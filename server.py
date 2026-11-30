@@ -11,6 +11,7 @@ SESSIONS=set(); LOCK=threading.Lock()
 def db():
  c=sqlite3.connect(DB,timeout=15)
  c.execute('CREATE TABLE IF NOT EXISTS results (id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, created_at TEXT NOT NULL)')
+ c.execute("CREATE TABLE IF NOT EXISTS mp_events (event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL)")
  return c
 with db() as c: pass
 class Handler(BaseHTTPRequestHandler):
@@ -38,6 +39,10 @@ class Handler(BaseHTTPRequestHandler):
    try:return self.send(200,(ROOT/filename).read_bytes(),'application/json; charset=utf-8')
    except FileNotFoundError:return self.send(404,{'error':'Question bank not found'})
   if path=='/api/health':return self.send(200,{'ok':True})
+  if path=='/api/events':
+   if not self.auth():return self.send(401,{'error':'Login required'})
+   with LOCK,db() as c: rows=[{'kind':k,'data':json.loads(d)} for k,d in c.execute('SELECT kind,data FROM mp_events')]
+   return self.send(200,rows)
   if path=='/api/results':
    if not self.auth():return self.send(401,{'error':'Login required'})
    with LOCK,db() as c:rows=[json.loads(r[0]) for r in c.execute('SELECT data FROM results ORDER BY id').fetchall()]
@@ -47,10 +52,18 @@ class Handler(BaseHTTPRequestHandler):
   try:data=self.body()
   except Exception:return self.send(400,{'error':'Invalid JSON'})
   path=self.path.split('?')[0]
+  if path=='/api/events':
+   if not isinstance(data,dict) or data.get('kind') not in ('answer','hint') or not isinstance(data.get('data'),dict):return self.send(400,{'error':'Invalid event'})
+   r=data['data']; eid=data.get('event_id','')
+   if not isinstance(eid,str) or not 1<=len(eid)<=150 or not isinstance(r.get('name'),str) or not 1<=len(r['name'].strip())<=100 or not isinstance(r.get('grade'),str) or not re.fullmatch(r'(?:[5-9]|10|11)\s*[^\d]{0,8}',r['grade']):return self.send(400,{'error':'Invalid student'})
+   if data['kind']=='answer' and not isinstance(r.get('ok'),bool):return self.send(400,{'error':'Invalid answer'})
+   if data['kind']=='hint' and r.get('step') not in (1,2,3):return self.send(400,{'error':'Invalid hint'})
+   with LOCK,db() as c:c.execute('INSERT OR IGNORE INTO mp_events VALUES (?,?,?)',(eid,data['kind'],json.dumps(r,ensure_ascii=False)))
+   return self.send(201,{'ok':True})
   if path=='/api/login':
    if not isinstance(data,dict) or not hmac.compare_digest(str(data.get('password','')),PASSWORD):return self.send(401,{'error':'Құпиясөз қате'})
    token=secrets.token_urlsafe(32);SESSIONS.add(token)
-   return self.send(200,{'ok':True},headers={'Set-Cookie':f'teacher_session={token}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.environ.get('HTTPS')=='1' else '')})
+   return self.send(200,{'ok':True},headers={'Set-Cookie':f'teacher_session={token}; HttpOnly; SameSite=Strict; Path=/'+('; Secure' if os.environ.get('HTTPS')=='1' or os.environ.get('RENDER')=='true' else '')})
   if path=='/api/logout':
    ck=SimpleCookie();ck.load(self.headers.get('Cookie',''));t=ck.get('teacher_session')
    if t:SESSIONS.discard(t.value)
